@@ -1,44 +1,25 @@
 ---
-# Playbook: Bootstrap syslog-enhanced (CEF/AMA collector, disk cleanup, cron jobs)
+# Playbook: Bootstrap syslog-enhanced (CEF/AMA collector, disk cleanup, cron.d jobs)
 # Based on bootstrap-syslog-enhanced.sh. Deploys the script and runs it with your vars.
 #
 # Usage:
 #   ansible-playbook -i inventory.yml bootstrap_syslog_enhanced.yml
-#   ansible-playbook -i inventory.yml bootstrap_syslog_enhanced.yml -e "collector_type=cef" -e "workspace_id=..." -e "primary_key=..."
 #
-# For CEF: set workspace_id, primary_key, and collector_type=cef (or use vault).
-# For AMA forwarder only: collector_type=ama (default).
+# bootstrap_mode (default fix_existing): fix_existing | ama | cef
+# For CEF: set workspace_id, primary_key, and bootstrap_mode=cef (or use vault).
 
 - name: Bootstrap syslog-enhanced on Linux hosts
   hosts: syslog_servers
   become: true
-  vars:
-    # Collector: 'ama' (Azure Sentinel Syslog AMA forwarder) or 'cef' (CEF collector)
-    collector_type: "{{ collector_type | default('ama') }}"
-    # For CEF only (Azure Log Analytics workspace)
-    workspace_id: "{{ workspace_id | default('') }}"
-    primary_key: "{{ primary_key | default('') }}"
-    # Script on controller: playbook_dir/../bootstrap-syslog-enhanced.sh (override if needed)
-    bootstrap_script_src: "{{ playbook_dir }}/../bootstrap-syslog-enhanced.sh"
-    # Where to install script on targets
-    bootstrap_script_dest: /usr/local/bin/bootstrap-syslog-enhanced.sh
-    bootstrap_log_file: /var/log/bootstrap-syslog-enhanced.log
-    # Cleanup / cron tuning (optional; match script env vars)
-    disk_threshold_percent: "{{ disk_threshold_percent | default(85) }}"
-    keep_kernels: "{{ keep_kernels | default(2) }}"
-    cleanup_days_ago: "{{ cleanup_days_ago | default(7) }}"
-    cleanup_days_log: "{{ cleanup_days_log | default(3) }}"
-    cleanup_large_mb: "{{ cleanup_large_mb | default(100) }}"
-    cleanup_docker: "{{ cleanup_docker | default(0) }}"
-    # Set installonly_limit in dnf.conf on RPM hosts (prevents /boot filling)
-    dnf_installonly_limit: "{{ dnf_installonly_limit | default(2) }}"
 
   tasks:
     - name: Deploy bootstrap-syslog-enhanced.sh
       ansible.builtin.copy:
         src: "{{ bootstrap_script_src }}"
         dest: "{{ bootstrap_script_dest }}"
-        mode: "0755"
+        mode: "0750"
+        owner: root
+        group: root
         force: true
       register: script_deployed
 
@@ -48,15 +29,12 @@
         regexp: '^\s*installonly_limit\s*='
         line: "installonly_limit={{ dnf_installonly_limit }}"
         insertafter: '^\[main\]'
-        insertbefore: '^\['
-      when:
-        - ansible_os_family == "RedHat"
-        - ansible_facts.get('os_family') is defined
+      when: ansible_facts['os_family'] == "RedHat"
 
     - name: Ensure cron service name (Debian vs RPM)
       ansible.builtin.set_fact:
-        cron_service: "{{ 'cron' if (ansible_os_family == 'Debian') else 'crond' }}"
-      when: ansible_os_family is defined
+        cron_service: "{{ 'cron' if (ansible_facts['os_family'] == 'Debian') else 'crond' }}"
+      when: ansible_facts['os_family'] is defined
 
     - name: Enable and start cron
       ansible.builtin.service:
@@ -69,25 +47,40 @@
 
     - name: Fail when CEF requested but credentials missing
       ansible.builtin.fail:
-        msg: "collector_type=cef requires workspace_id and primary_key (or use -e / vault)."
+        msg: "bootstrap_mode=cef requires workspace_id and primary_key (or use -e / vault)."
       when:
-        - collector_type == 'cef'
+        - bootstrap_mode == 'cef'
         - (workspace_id | default('') | length == 0) or (primary_key | default('') | length == 0)
+
+    - name: Run bootstrap (fix existing relays; no collector reinstall)
+      ansible.builtin.command:
+        cmd: "{{ bootstrap_script_dest }} --fix-existing"
+      environment:
+        DISK_THRESHOLD_PERCENT: "{{ disk_threshold_percent | string }}"
+        VARLOG_TRUNCATE_PERCENT: "{{ varlog_truncate_percent | string }}"
+        KEEP_KERNELS: "{{ keep_kernels | string }}"
+        CLEANUP_DAYS_AGO: "{{ cleanup_days_ago | string }}"
+        CLEANUP_DAYS_LOG: "{{ cleanup_days_log | string }}"
+        CLEANUP_LARGE_MB: "{{ cleanup_large_mb | string }}"
+        CLEANUP_DOCKER: "{{ cleanup_docker | string }}"
+      when: bootstrap_mode == 'fix_existing'
+      register: bootstrap_fix_existing
+      changed_when: true
 
     - name: Run bootstrap (AMA forwarder)
       ansible.builtin.command:
         cmd: "{{ bootstrap_script_dest }} --ama"
       environment:
-        LOG_FILE: "{{ bootstrap_log_file }}"
-        DISK_THRESHOLD_PERCENT: "{{ disk_threshold_percent }}"
-        KEEP_KERNELS: "{{ keep_kernels }}"
-        CLEANUP_DAYS_AGO: "{{ cleanup_days_ago }}"
-        CLEANUP_DAYS_LOG: "{{ cleanup_days_log }}"
-        CLEANUP_LARGE_MB: "{{ cleanup_large_mb }}"
-        CLEANUP_DOCKER: "{{ cleanup_docker }}"
-      when: collector_type == 'ama'
-      register: bootstrap_run
-      changed_when: bootstrap_run.rc == 0
+        DISK_THRESHOLD_PERCENT: "{{ disk_threshold_percent | string }}"
+        VARLOG_TRUNCATE_PERCENT: "{{ varlog_truncate_percent | string }}"
+        KEEP_KERNELS: "{{ keep_kernels | string }}"
+        CLEANUP_DAYS_AGO: "{{ cleanup_days_ago | string }}"
+        CLEANUP_DAYS_LOG: "{{ cleanup_days_log | string }}"
+        CLEANUP_LARGE_MB: "{{ cleanup_large_mb | string }}"
+        CLEANUP_DOCKER: "{{ cleanup_docker | string }}"
+      when: bootstrap_mode == 'ama'
+      register: bootstrap_run_ama
+      changed_when: bootstrap_run_ama.rc == 0
 
     - name: Run bootstrap (CEF collector)
       ansible.builtin.command:
@@ -95,34 +88,128 @@
       environment:
         WORKSPACE_ID: "{{ workspace_id }}"
         PRIMARY_KEY: "{{ primary_key }}"
-        LOG_FILE: "{{ bootstrap_log_file }}"
-        DISK_THRESHOLD_PERCENT: "{{ disk_threshold_percent }}"
-        KEEP_KERNELS: "{{ keep_kernels }}"
-        CLEANUP_DAYS_AGO: "{{ cleanup_days_ago }}"
-        CLEANUP_DAYS_LOG: "{{ cleanup_days_log }}"
-        CLEANUP_LARGE_MB: "{{ cleanup_large_mb }}"
-        CLEANUP_DOCKER: "{{ cleanup_docker }}"
+        DISK_THRESHOLD_PERCENT: "{{ disk_threshold_percent | string }}"
+        VARLOG_TRUNCATE_PERCENT: "{{ varlog_truncate_percent | string }}"
+        KEEP_KERNELS: "{{ keep_kernels | string }}"
+        CLEANUP_DAYS_AGO: "{{ cleanup_days_ago | string }}"
+        CLEANUP_DAYS_LOG: "{{ cleanup_days_log | string }}"
+        CLEANUP_LARGE_MB: "{{ cleanup_large_mb | string }}"
+        CLEANUP_DOCKER: "{{ cleanup_docker | string }}"
       when:
-        - collector_type == 'cef'
+        - bootstrap_mode == 'cef'
         - workspace_id | length > 0
         - primary_key | length > 0
-      register: bootstrap_run
-      changed_when: bootstrap_run.rc == 0
+      register: bootstrap_run_cef
+      changed_when: bootstrap_run_cef.rc == 0
+      no_log: true
 
-  # Optional: manage crons via Ansible (source of truth) instead of script
-  # Uncomment and adjust if you prefer cron module over script-managed crontab
-  #  post_tasks:
-  #    - name: Cron - daily disk cleanup
-  #      ansible.builtin.cron:
-  #        name: "bootstrap-syslog disk cleanup"
-  #        minute: "0"
-  #        hour: "2"
-  #        job: "{{ bootstrap_script_dest }} --disk-cleanup >> {{ bootstrap_log_file }} 2>&1"
-  #        user: root
-  #    - name: Cron - emergency fail-safe every 6h
-  #      ansible.builtin.cron:
-  #        name: "bootstrap-syslog emergency"
-  #        minute: "30"
-  #        hour: "*/6"
-  #        job: "{{ bootstrap_script_dest }} --emergency >> {{ bootstrap_log_file }} 2>&1"
-  #        user: root
+    - name: Dry-run logrotate configuration
+      ansible.builtin.command:
+        cmd: logrotate -d /etc/logrotate.conf
+      register: logrotate_dry_run
+      changed_when: false
+      failed_when: false
+
+    - name: Assert logrotate has no duplicate log entries
+      ansible.builtin.assert:
+        that:
+          - >-
+            'duplicate log entry' not in (
+            logrotate_dry_run.stdout | default('')
+            + logrotate_dry_run.stderr | default('')
+            )
+        fail_msg: "logrotate -d reported duplicate log entry; fix logrotate.d before proceeding."
+
+    - name: Verify bootstrap cron.d file exists
+      ansible.builtin.stat:
+        path: /etc/cron.d/bootstrap-syslog-enhanced
+      register: bootstrap_cron_d
+      changed_when: false
+
+    - name: Assert bootstrap cron.d file is present
+      ansible.builtin.assert:
+        that:
+          - bootstrap_cron_d.stat.exists
+        fail_msg: "/etc/cron.d/bootstrap-syslog-enhanced is missing after bootstrap run."
+
+    - name: Read root crontab
+      ansible.builtin.command:
+        cmd: crontab -l
+      register: root_crontab
+      changed_when: false
+      failed_when: false
+
+    - name: Assert root crontab has no legacy bootstrap cron lines
+      ansible.builtin.assert:
+        that:
+          - "'systemctl restart azuremonitoragent' not in (root_crontab.stdout | default(''))"
+          - "'find /var/log' not in (root_crontab.stdout | default(''))"
+        fail_msg: "Root crontab still contains legacy bootstrap-syslog jobs; run script --fix-existing."
+
+    - name: Check rsyslog and azuremonitoragent service state
+      ansible.builtin.command:
+        cmd: "systemctl is-active {{ item }}"
+      loop:
+        - rsyslog
+        - azuremonitoragent
+      register: service_active_checks
+      changed_when: false
+      failed_when: false
+
+    - name: Warn when expected services are not active
+      ansible.builtin.debug:
+        msg: "WARNING: {{ item.item }} is not active (systemctl reported {{ item.stdout | default('unknown') }})"
+      loop: "{{ service_active_checks.results }}"
+      when: item.stdout != 'active'
+
+    - name: Read host firewall input chain (nftables)
+      ansible.builtin.command:
+        cmd: nft list chain inet filter input
+      register: nft_input
+      changed_when: false
+      failed_when: false
+
+    - name: Assert the host firewall accepts syslog on 514 tcp and udp
+      ansible.builtin.assert:
+        that:
+          - "'tcp dport 514 accept' in nft_input.stdout"
+          - "'udp dport 514 accept' in nft_input.stdout"
+        fail_msg: >-
+          nftables drops syslog on 514 (CIS images accept only SSH). Senders and the load balancer
+          probe get no answer; run the script with --fix-existing.
+      when: nft_input.rc == 0
+
+    - name: Read listening sockets on 514
+      ansible.builtin.command:
+        cmd: ss -lntu
+      register: listen_514
+      changed_when: false
+
+    - name: Assert rsyslog listens on 514 tcp and udp
+      ansible.builtin.assert:
+        that:
+          - listen_514.stdout_lines | select('search', '^tcp .*:514 ') | list | length > 0
+          - listen_514.stdout_lines | select('search', '^udp .*:514 ') | list | length > 0
+        fail_msg: "Nothing listens on 514 tcp/udp; check rsyslog."
+
+    - name: Read /boot usage
+      ansible.builtin.shell:
+        cmd: df -P /boot | awk 'NR==2 {gsub(/%/,""); print $5}'
+      register: boot_pct
+      changed_when: false
+
+    - name: Assert /boot has room for kernel updates
+      ansible.builtin.assert:
+        that:
+          - (boot_pct.stdout | int) < 85
+        fail_msg: "/boot is {{ boot_pct.stdout }}% full; kernel updates will fail. Run the script with --fix-existing."
+
+    - name: Collect disk usage for / and /var/log
+      ansible.builtin.command:
+        cmd: df -h / /var/log
+      register: df_usage
+      changed_when: false
+
+    - name: Disk usage for / and /var/log
+      ansible.builtin.debug:
+        msg: "{{ df_usage.stdout_lines }}"

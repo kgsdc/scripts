@@ -208,3 +208,7 @@ Transcripts/
 *.tmp
 *.temp
 .cache/
+# Ansible local files: SSH keys/certs, real inventory and vars
+ansible/bastion-ssh/
+ansible/inventory.yml
+ansible/group_vars/syslog_servers.yml
