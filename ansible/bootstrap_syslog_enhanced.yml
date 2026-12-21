@@ -162,6 +162,48 @@
       loop: "{{ service_active_checks.results }}"
       when: item.stdout != 'active'
 
+    - name: Read host firewall input chain (nftables)
+      ansible.builtin.command:
+        cmd: nft list chain inet filter input
+      register: nft_input
+      changed_when: false
+      failed_when: false
+
+    - name: Assert the host firewall accepts syslog on 514 tcp and udp
+      ansible.builtin.assert:
+        that:
+          - "'tcp dport 514 accept' in nft_input.stdout"
+          - "'udp dport 514 accept' in nft_input.stdout"
+        fail_msg: >-
+          nftables drops syslog on 514 (CIS images accept only SSH). Senders and the load balancer
+          probe get no answer; run the script with --fix-existing.
+      when: nft_input.rc == 0
+
+    - name: Read listening sockets on 514
+      ansible.builtin.command:
+        cmd: ss -lntu
+      register: listen_514
+      changed_when: false
+
+    - name: Assert rsyslog listens on 514 tcp and udp
+      ansible.builtin.assert:
+        that:
+          - listen_514.stdout_lines | select('search', '^tcp .*:514 ') | list | length > 0
+          - listen_514.stdout_lines | select('search', '^udp .*:514 ') | list | length > 0
+        fail_msg: "Nothing listens on 514 tcp/udp; check rsyslog."
+
+    - name: Read /boot usage
+      ansible.builtin.shell:
+        cmd: df -P /boot | awk 'NR==2 {gsub(/%/,""); print $5}'
+      register: boot_pct
+      changed_when: false
+
+    - name: Assert /boot has room for kernel updates
+      ansible.builtin.assert:
+        that:
+          - (boot_pct.stdout | int) < 85
+        fail_msg: "/boot is {{ boot_pct.stdout }}% full; kernel updates will fail. Run the script with --fix-existing."
+
     - name: Collect disk usage for / and /var/log
       ansible.builtin.command:
         cmd: df -h / /var/log

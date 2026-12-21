@@ -222,6 +222,59 @@ install_dnf_keepcache_false() {
 }
 
 # -----------------------------------------------------------------------------
+# Host firewall: accept syslog on 514/tcp and 514/udp
+# -----------------------------------------------------------------------------
+# CIS Oracle Linux 9 images (2.0.x) load an nftables ruleset whose input policy is drop and which
+# accepts only SSH. Senders and the Azure load balancer probe (168.63.129.16) then get no answer
+# on 514 and the relay receives nothing, while tests sent from the host itself still pass.
+SYSLOG_PORTS="${SYSLOG_PORTS:-514}"
+NFT_SYSLOG_FILE=/etc/nftables/syslog-relay.nft
+NFT_BOOT_CONF=/etc/sysconfig/nftables.conf
+
+open_syslog_ports() {
+    local port proto
+    if command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld 2>/dev/null; then
+        for port in $SYSLOG_PORTS; do
+            for proto in tcp udp; do
+                firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null 2>&1 || true
+            done
+        done
+        firewall-cmd --reload >/dev/null 2>&1 || true
+        log --info "firewalld: opened ${SYSLOG_PORTS} tcp/udp."
+    fi
+
+    command -v nft &>/dev/null || return 0
+    nft list chain inet filter input &>/dev/null || return 0   # no inet filter input chain: nothing filters
+    mkdir -p "$(dirname "$NFT_SYSLOG_FILE")"
+    {
+        echo "# Syslog relay: accept syslog from senders and the Azure load balancer probe (bootstrap-syslog-enhanced)."
+        for port in $SYSLOG_PORTS; do
+            echo "add rule inet filter input tcp dport $port accept"
+            echo "add rule inet filter input udp dport $port accept"
+        done
+    } > "$NFT_SYSLOG_FILE"
+    chmod 0600 "$NFT_SYSLOG_FILE"
+    # Persist: the nftables service loads $NFT_BOOT_CONF at boot.
+    if [ -f "$NFT_BOOT_CONF" ] && ! grep -qF "$NFT_SYSLOG_FILE" "$NFT_BOOT_CONF"; then
+        echo "include \"$NFT_SYSLOG_FILE\"" >> "$NFT_BOOT_CONF"
+    fi
+    # Live: add only the rules that are missing.
+    for port in $SYSLOG_PORTS; do
+        for proto in tcp udp; do
+            if ! nft list chain inet filter input 2>/dev/null | grep -qE "${proto} dport ${port} accept"; then
+                nft add rule inet filter input "$proto" dport "$port" accept 2>/dev/null \
+                    || log --warn "nftables: could not add ${proto}/${port} rule."
+            fi
+        done
+    done
+    if nft -c -f "$NFT_BOOT_CONF" 2>/dev/null; then
+        log --info "nftables: ${SYSLOG_PORTS} tcp/udp accepted now and at boot ($NFT_SYSLOG_FILE)."
+    else
+        log --warn "nftables: $NFT_BOOT_CONF failed its syntax check; review it."
+    fi
+}
+
+# -----------------------------------------------------------------------------
 # /boot: one kernel line, at most BOOT_KERNELS_KEEP versions
 # -----------------------------------------------------------------------------
 # Oracle Linux images ship two kernel lines (UEK, which boots, and the Red Hat compatible
@@ -787,6 +840,7 @@ run_fix_existing() {
     log --info "--fix-existing: logrotate, cron, dnf keepcache, disk check (no AMA reinstall)."
     install_script_to_sbin
     ensure_waagent_provisioned_marker
+    open_syslog_ports
     install_logrotate_config
     remove_legacy_cron_jobs
     install_cron_d_file
@@ -812,7 +866,7 @@ usage() {
     echo "Options:"
     echo "  --cef              Use CEF collector (requires WORKSPACE_ID and PRIMARY_KEY)."
     echo "  --ama              Use Azure Sentinel Syslog AMA forwarder (default)."
-    echo "  --fix-existing     On an installed host: logrotate, cron.d, dnf keepcache, /boot kernel cap, disk check (no AMA reinstall)."
+    echo "  --fix-existing     On an installed host: open 514 in the host firewall, logrotate, cron.d, dnf keepcache, /boot kernel cap, disk check (no AMA reinstall)."
     echo "  --disk-cleanup     Run full disk cleanup only."
     echo "  --restart-services After --disk-cleanup, restart key services."
     echo "  --maintenance      Nightly maintenance (dnf/apt, always clean packages cache, journal vacuum)."
@@ -897,6 +951,7 @@ main() {
     elif "$use_ama"; then
         install_ama_forwarder
     fi
+    open_syslog_ports
 
     run_disk_cleanup_now
     install_logrotate_config
