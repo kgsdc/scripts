@@ -265,9 +265,9 @@ delete_rotated_var_log_by_mtime() {
 
 cleanup_ama() {
     log --info "[cleanup] Azure Monitor Agent (events, log, cache) - old or large files only."
-    for base in /var/opt/microsoft/azuremonitoragent/events /var/opt/microsoft/azuremonitoragent/log /var/lib/microsoft/azuremonitoragent; do
-        delete_old_or_large_by_creation "$base" "$CLEANUP_DAYS_AGO" "$CLEANUP_LARGE_MB"
-    done
+    # Only the agent's own logs. events/ is the upload buffer (deleting it drops Sentinel data)
+    # and /var/lib/microsoft/azuremonitoragent is agent state.
+    delete_old_or_large_by_creation /var/opt/microsoft/azuremonitoragent/log "$CLEANUP_DAYS_AGO" "$CLEANUP_LARGE_MB"
 }
 
 cleanup_journal_and_var_log() {
@@ -353,7 +353,8 @@ cleanup_docker_optional() {
 cleanup_other_known_dirs() {
     delete_old_or_large_by_creation /var/log/azure "$CLEANUP_DAYS_AGO" 0
     rm -f /var/log/waagent.log.1 /var/log/waagent.log.2 2>/dev/null || true
-    delete_old_or_large_by_creation /var/lib/waagent "$CLEANUP_DAYS_AGO" 0
+    # Never clean /var/lib/waagent: it holds the guest agent's state (provisioned marker,
+    # certificates, goal state). Deleting it leaves the agent stuck on its next restart.
     delete_old_or_large_by_creation /var/crash 14 0
 }
 
@@ -651,9 +652,25 @@ enable_crond() {
 # Fix-existing hosts (no AMA reinstall)
 # -----------------------------------------------------------------------------
 
+# The old cleanup deleted /var/lib/waagent/provisioned. Without it the guest agent treats
+# the VM as new on restart and waits forever for ovf-env.xml. Recreate it with the value the
+# agent writes itself: the SMBIOS UUID with its first three groups byte-swapped.
+ensure_waagent_provisioned_marker() {
+    local f=/var/lib/waagent/provisioned uuid a b c d e
+    [ -d /var/lib/waagent ] || return 0
+    [ -f "$f" ] && return 0
+    [ -r /sys/class/dmi/id/product_uuid ] || { log --warn "waagent: no SMBIOS UUID; cannot restore $f"; return 0; }
+    uuid=$(tr 'A-F' 'a-f' < /sys/class/dmi/id/product_uuid)
+    IFS=- read -r a b c d e <<< "$uuid"
+    _swap() { echo "$1" | sed -E 's/(..)/\1 /g' | awk '{for(i=NF;i>0;i--) printf "%s",$i}'; }
+    printf '%s' "$(_swap "$a")-$(_swap "$b")-$(_swap "$c")-$d-$e" > "$f" && chmod 0644 "$f"
+    log --warn "waagent: restored missing $f (deleted by an earlier cleanup)."
+}
+
 run_fix_existing() {
     log --info "--fix-existing: logrotate, cron, dnf keepcache, disk check (no AMA reinstall)."
     install_script_to_sbin
+    ensure_waagent_provisioned_marker
     install_logrotate_config
     remove_legacy_cron_jobs
     install_cron_d_file
