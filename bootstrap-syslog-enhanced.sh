@@ -222,6 +222,111 @@ install_dnf_keepcache_false() {
 }
 
 # -----------------------------------------------------------------------------
+# /boot: one kernel line, at most BOOT_KERNELS_KEEP versions
+# -----------------------------------------------------------------------------
+# Oracle Linux images ship two kernel lines (UEK, which boots, and the Red Hat compatible
+# kernel, which never does). installonly_limit counts each line separately and never removes
+# the running kernel, and relays are rarely rebooted, so /boot (794 MiB on the old image)
+# filled with six kernels. Keep only the line that is running, capped at BOOT_KERNELS_KEEP.
+
+BOOT_KERNELS_KEEP="${BOOT_KERNELS_KEEP:-2}"
+RHCK_PACKAGES="kernel kernel-core kernel-modules kernel-modules-core kernel-modules-extra"
+
+set_dnf_main_option() {
+    local key="$1" value="$2" f=/etc/dnf/dnf.conf
+    if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$f"; then
+        sed -i -E "s|^[[:space:]]*${key}[[:space:]]*=.*|${key}=${value}|" "$f"
+    else
+        echo "${key}=${value}" >> "$f"
+    fi
+}
+
+running_uek() { [[ "$(uname -r)" == *uek* ]]; }
+
+vdo_in_use() {
+    lsblk -rno FSTYPE 2>/dev/null | grep -qx vdo && return 0
+    command -v dmsetup &>/dev/null && dmsetup ls --target vdo 2>/dev/null | grep -qv '^No devices'
+}
+
+install_dnf_kernel_policy() {
+    [ -f /etc/dnf/dnf.conf ] || return 0
+    set_dnf_main_option installonly_limit "$BOOT_KERNELS_KEEP"
+    if running_uek && ! vdo_in_use; then
+        local current pkg merged
+        current=$(sed -nE 's/^[[:space:]]*(excludepkgs|exclude)[[:space:]]*=[[:space:]]*(.*)/\2/p' /etc/dnf/dnf.conf | tail -1)
+        merged="$current"
+        for pkg in $RHCK_PACKAGES kmod-kvdo; do
+            [[ " $merged " == *" $pkg "* ]] || merged="${merged:+$merged }$pkg"
+        done
+        sed -i -E '/^[[:space:]]*exclude[[:space:]]*=/d' /etc/dnf/dnf.conf
+        set_dnf_main_option excludepkgs "$merged"
+        log --info "dnf: installonly_limit=$BOOT_KERNELS_KEEP; Red Hat compatible kernel excluded (UEK is running)."
+    else
+        log --info "dnf: installonly_limit=$BOOT_KERNELS_KEEP."
+    fi
+}
+
+prune_boot_kernels() {
+    command -v dnf &>/dev/null && command -v rpm &>/dev/null || return 0
+    local before after rhck plan dependents left old running
+    before=$(get_usage_percent /boot)
+
+    if running_uek; then
+        # shellcheck disable=SC2086
+        rhck=$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' $RHCK_PACKAGES 2>/dev/null | grep -v 'not installed' || true)
+        if [ -n "$rhck" ]; then
+            if vdo_in_use; then
+                log --warn "/boot: VDO volume in use; keeping the Red Hat compatible kernel."
+            else
+                # shellcheck disable=SC2086
+                plan=$(dnf remove --assumeno --disableexcludes=main $rhck 2>&1 || true)
+                dependents=$(printf '%s\n' "$plan" | sed -n '/^Removing dependent packages:/,/^Transaction Summary/p' \
+                    | awk 'NF>=4 && $1!="Removing" && $1!="Transaction" {print $1}' | grep -vxE 'kmod-kvdo|vdo' || true)
+                if [ -n "$dependents" ]; then
+                    log --warn "/boot: removing the Red Hat compatible kernel would also remove: $(echo $dependents); skipped."
+                else
+                    # shellcheck disable=SC2086
+                    dnf -y remove --disableexcludes=main $rhck >>"$LOG_FILE" 2>&1 || true
+                    # shellcheck disable=SC2086
+                    left=$(rpm -q $RHCK_PACKAGES 2>/dev/null | grep -v 'not installed' || true)
+                    if [ -z "$left" ]; then
+                        log --info "/boot: removed unused Red Hat compatible kernels: $(echo $rhck)"
+                    else
+                        log --warn "/boot: Red Hat compatible kernels still installed: $(echo $left)"
+                    fi
+                fi
+            fi
+        fi
+    fi
+
+    # Keep the newest BOOT_KERNELS_KEEP versions of each kernel package, and always the running
+    # kernel. (dnf's own --oldinstallonly removed the fallback kernel in testing.)
+    running=$(uname -r); running=${running%.*}
+    old=$(dnf -q repoquery --installed --installonly --disableexcludes=main \
+        --latest-limit=-"$BOOT_KERNELS_KEEP" 2>/dev/null | grep -vF -- "$running" | grep -E '^kernel' || true)
+    if [ -n "$old" ]; then
+        # shellcheck disable=SC2086
+        if dnf -y remove --disableexcludes=main $old >>"$LOG_FILE" 2>&1; then
+            log --info "/boot: removed old kernels: $(echo $old)"
+        else
+            log --warn "/boot: removing old kernels failed: $(echo $old)"
+        fi
+    fi
+
+    # kdump builds its own initramfs per kernel and does not remove it with the kernel.
+    local img ver
+    for img in /boot/initramfs-*kdump.img; do
+        [ -f "$img" ] || continue
+        ver=${img#/boot/initramfs-}; ver=${ver%kdump.img}
+        if [ ! -d "/lib/modules/$ver" ]; then
+            rm -f "$img" && log --info "/boot: removed kdump image of removed kernel $ver"
+        fi
+    done
+    after=$(get_usage_percent /boot)
+    log --info "/boot: ${before}% -> ${after}% used (running $(uname -r))."
+}
+
+# -----------------------------------------------------------------------------
 # Cleanup jobs (one-time and cron)
 # -----------------------------------------------------------------------------
 # Under /var/log: only delete rotated files by mtime; never touch live logs or audit/.
@@ -409,9 +514,13 @@ run_maintenance() {
     fi
 
     if "$IS_RPM"; then
+        # Make room in /boot first: a kernel update cannot install into a full /boot.
+        install_dnf_kernel_policy
+        prune_boot_kernels
         if ! dnf -y upgrade --refresh >>"$LOG_FILE" 2>&1; then
             log --warn "dnf upgrade --refresh failed (continuing with cache clean and journal vacuum)."
         fi
+        prune_boot_kernels
         dnf clean packages 2>/dev/null || true
         if [ -x /usr/sbin/uptrack-upgrade ]; then
             /usr/sbin/uptrack-upgrade --cleanup 2>/dev/null || true
@@ -478,7 +587,7 @@ get_usage_percent() {
 
 # Deduplicated list of mount points to watch (by filesystem device).
 get_monitor_mounts() {
-    local candidates=("/" "/var/log" "/var")
+    local candidates=("/" "/var/log" "/var" "/boot")
     local m dev
     declare -A _seen_fs=()
     for m in "${candidates[@]}"; do
@@ -539,6 +648,7 @@ mounts_above_threshold() {
     local mount usage
     while IFS= read -r mount; do
         [ -z "$mount" ] && continue
+        [ "$mount" = "/boot" ] && continue   # a service restart cannot free /boot
         usage=$(get_usage_percent "$mount")
         if [ -n "$usage" ] && [ "$usage" -ge "$DISK_THRESHOLD_PERCENT" ]; then
             return 0
@@ -567,6 +677,12 @@ run_emergency_cleanup_if_needed() {
     vl_usage=$(get_usage_percent "/var/log")
     if [ -n "$vl_usage" ] && [ "$vl_usage" -ge "$DISK_THRESHOLD_PERCENT" ]; then
         emergency_var_log_mount_actions
+    fi
+
+    if [ "$(get_usage_percent /boot)" -ge "$DISK_THRESHOLD_PERCENT" ]; then
+        log --warn "FAIL-SAFE: /boot at $(get_usage_percent /boot)% — removing old and unused kernels."
+        install_dnf_kernel_policy
+        prune_boot_kernels
     fi
 
     log --warn "FAIL-SAFE: running general disk cleanup."
@@ -675,6 +791,8 @@ run_fix_existing() {
     remove_legacy_cron_jobs
     install_cron_d_file
     install_dnf_keepcache_false
+    install_dnf_kernel_policy
+    prune_boot_kernels
     enable_crond
     run_emergency_cleanup_if_needed
     log --info "--fix-existing completed."
@@ -694,7 +812,7 @@ usage() {
     echo "Options:"
     echo "  --cef              Use CEF collector (requires WORKSPACE_ID and PRIMARY_KEY)."
     echo "  --ama              Use Azure Sentinel Syslog AMA forwarder (default)."
-    echo "  --fix-existing     On an installed host: logrotate, cron.d, dnf keepcache, disk check (no AMA reinstall)."
+    echo "  --fix-existing     On an installed host: logrotate, cron.d, dnf keepcache, /boot kernel cap, disk check (no AMA reinstall)."
     echo "  --disk-cleanup     Run full disk cleanup only."
     echo "  --restart-services After --disk-cleanup, restart key services."
     echo "  --maintenance      Nightly maintenance (dnf/apt, always clean packages cache, journal vacuum)."
@@ -785,6 +903,8 @@ main() {
     remove_legacy_cron_jobs
     install_cron_d_file
     install_dnf_keepcache_false
+    install_dnf_kernel_policy
+    prune_boot_kernels
     enable_crond
     run_emergency_cleanup_if_needed
 
