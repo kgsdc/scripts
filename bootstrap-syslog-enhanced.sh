@@ -222,6 +222,33 @@ install_dnf_keepcache_false() {
 }
 
 # -----------------------------------------------------------------------------
+# /var/log SELinux label (data disk formatted at first boot)
+# -----------------------------------------------------------------------------
+# cloud-init formats and mounts a new /var/log data disk before any relabel, so the filesystem
+# root comes up unlabeled_t. rsyslog, journald, auditd and sshd/PAM then cannot write their logs
+# (Entra SSH logins fail), while forwarding to AMA keeps working and hides it. Cheap to check,
+# so it runs on every invocation, cron included.
+ensure_var_log_selinux_context() {
+    command -v selinuxenabled &>/dev/null && selinuxenabled || return 0
+    local fixed=false
+    if [[ "$(stat -c %C /var/log 2>/dev/null)" != *:var_log_t:* ]]; then
+        restorecon -RF /var/log 2>/dev/null && fixed=true
+        log --warn "/var/log had the wrong SELinux label; relabeled it."
+    fi
+    if command -v auditd &>/dev/null && [ ! -d /var/log/audit ]; then
+        install -d -m 0700 -o root -g root /var/log/audit
+        restorecon -RF /var/log/audit 2>/dev/null || true
+        fixed=true
+        log --info "Created /var/log/audit."
+    fi
+    if "$fixed"; then
+        systemctl restart systemd-journald 2>/dev/null || true
+        systemctl restart rsyslog 2>/dev/null || true
+        service auditd restart >/dev/null 2>&1 || true
+    fi
+}
+
+# -----------------------------------------------------------------------------
 # Host firewall: accept syslog on 514/tcp and 514/udp
 # -----------------------------------------------------------------------------
 # CIS Oracle Linux 9 images (2.0.x) load an nftables ruleset whose input policy is drop and which
@@ -887,6 +914,7 @@ usage() {
 main() {
     require_root
     init_log_file_dir
+    ensure_var_log_selinux_context
 
     local use_cef=false
     local use_ama=true
