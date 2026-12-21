@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
 # Script Name: bootstrap-syslog-enhanced.sh
-# Description: Standalone script that installs the CEF/Syslog collector (Azure Sentinel
-#              connector), configures log cleanup jobs, and installs cron jobs for
-#              maintenance and Azure Monitor agent restart.
+# Description: Installs CEF/Syslog or AMA forwarder (Azure Sentinel), configures rsyslog
+#              logrotate (hourly, HUP), cron.d maintenance/watchdog/emergency jobs, and
+#              disk fail-safes so syslog relays do not fill /var/log or root.
 #
 # Corporate Use License:
 #   This script is provided "as is", without warranty of any kind, express or implied,
@@ -13,16 +13,23 @@
 set -euo pipefail
 
 # -----------------------------------------------------------------------------
-# Standalone helpers 
+# Standalone helpers
 # -----------------------------------------------------------------------------
 
-LOG_FILE="${LOG_FILE:-/var/log/bootstrap-syslog-enhanced.log}"
+INSTALLED_SCRIPT="/usr/local/sbin/bootstrap-syslog-enhanced.sh"
+SCRIPT_URL="${SCRIPT_URL:-https://raw.githubusercontent.com/kgsdc/scripts/main/bootstrap-syslog-enhanced.sh}"
+LOG_FILE="${LOG_FILE:-/var/lib/bootstrap-syslog/bootstrap-syslog-enhanced.log}"
+CRON_LOGGER_PIPE='2>&1 | /usr/bin/logger -t bootstrap-syslog-enhanced'
 
 # Cleanup policy: only remove files that are OLD or LARGE (never wipe entire dirs).
 CLEANUP_DAYS_AGO="${CLEANUP_DAYS_AGO:-7}"       # remove files older than N days
-CLEANUP_DAYS_LOG="${CLEANUP_DAYS_LOG:-3}"      # /var/log generic
+CLEANUP_DAYS_LOG="${CLEANUP_DAYS_LOG:-3}"      # rotated /var/log files (mtime)
 CLEANUP_LARGE_MB="${CLEANUP_LARGE_MB:-100}"    # remove files larger than N MiB in agent/cache dirs
 KEEP_KERNELS="${KEEP_KERNELS:-2}"              # keep this many newest kernels (for /boot cleanup on RPM)
+
+init_log_file_dir() {
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+}
 
 log() {
     local level="[INFO]"
@@ -33,8 +40,11 @@ log() {
         -e|--error) level="[ERROR]"; message="${*:2}" ;;
         *)          level="[INFO]";  message="$*" ;;
     esac
-    echo "$(date +'%Y-%m-%d %H:%M:%S') $level - $message" | tee -a "$LOG_FILE"
-    logger -p "user.info" -t "bootstrap-syslog-enhanced" "$level $message"
+    local line
+    line="$(date +'%Y-%m-%d %H:%M:%S') $level - $message"
+    echo "$line"
+    { echo "$line" >> "$LOG_FILE"; } 2>/dev/null || true
+    logger -p "user.info" -t "bootstrap-syslog-enhanced" "$level $message" 2>/dev/null || true
 }
 
 require_root() {
@@ -44,28 +54,31 @@ require_root() {
     fi
 }
 
-add_cron_job_if_not_exists() {
-    local cron_string=""
-    local command=""
-    while [[ "$#" -gt 0 ]]; do
-        case $1 in
-            --cron-string) shift; cron_string="$1" ;;
-            --command)     shift; command="$1" ;;
-            *) echo "Unknown option: $1"; return 1 ;;
-        esac
-        shift
-    done
-    if [ -z "$cron_string" ] || [ -z "$command" ]; then
-        log --error "add_cron_job_if_not_exists: Both --cron-string and --command are required."
-        return 1
+install_script_to_sbin() {
+    local src=""
+    install -d -m 0755 /usr/local/sbin 2>/dev/null || mkdir -p /usr/local/sbin
+    if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+        src="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
     fi
-    local cron_job="$cron_string $command"
-    if ! (crontab -l 2>/dev/null | grep -Fq "$cron_job"); then
-        (crontab -l 2>/dev/null; echo "$cron_job") | crontab -
-        log --info "Cron job added: $cron_job"
-    else
-        log --info "Cron job already exists: $cron_job"
+    if [ -z "$src" ]; then
+        # Run as "curl ... | bash" (cloud-init): there is no file to copy, so fetch it.
+        if curl -fsSL --retry 5 -o "$INSTALLED_SCRIPT.tmp" "$SCRIPT_URL" && bash -n "$INSTALLED_SCRIPT.tmp"; then
+            install -m 0750 "$INSTALLED_SCRIPT.tmp" "$INSTALLED_SCRIPT"
+            rm -f "$INSTALLED_SCRIPT.tmp"
+            log --info "Downloaded script from $SCRIPT_URL to $INSTALLED_SCRIPT"
+        else
+            rm -f "$INSTALLED_SCRIPT.tmp"
+            log --warn "Could not install $INSTALLED_SCRIPT from $SCRIPT_URL; cron jobs will fail until it exists."
+        fi
+        return 0
     fi
+    if [ "$src" -ef "$INSTALLED_SCRIPT" ]; then
+        chmod 0750 "$INSTALLED_SCRIPT" 2>/dev/null || true
+        log --info "Script already at $INSTALLED_SCRIPT"
+        return 0
+    fi
+    install -m 0750 "$src" "$INSTALLED_SCRIPT"
+    log --info "Installed script to $INSTALLED_SCRIPT"
 }
 
 # -----------------------------------------------------------------------------
@@ -73,7 +86,6 @@ add_cron_job_if_not_exists() {
 # -----------------------------------------------------------------------------
 
 install_cef_collector() {
-    # CEF collector (Azure Sentinel): requires WORKSPACE_ID and PRIMARY_KEY.
     if [ -z "${WORKSPACE_ID:-}" ] || [ -z "${PRIMARY_KEY:-}" ]; then
         log --warn "WORKSPACE_ID and PRIMARY_KEY not set. Skipping CEF collector install."
         return 0
@@ -83,24 +95,23 @@ install_cef_collector() {
         return 0
     fi
     log --info "Port 514/6514 not in use. Installing CEF collector (Azure Sentinel connector)..."
-    local dir="${BASH_SOURCE%/*}"
-    dir="$(cd "${dir:-.}" && pwd)"
+    local dir
+    dir="$(mktemp -d)"
     ( cd "$dir" && wget -q -O cef_installer.py "https://raw.githubusercontent.com/Azure/Azure-Sentinel/master/DataConnectors/CEF/cef_installer.py" )
-    python3 "$dir/cef_installer.py" "$WORKSPACE_ID" "$PRIMARY_KEY" >> "$LOG_FILE" 2>&1
+    { python3 "$dir/cef_installer.py" "$WORKSPACE_ID" "$PRIMARY_KEY"; } >>"$LOG_FILE" 2>&1 || true
     log --info "CEF collector install completed."
 }
 
 install_ama_forwarder() {
-    # Azure Monitor / Syslog forwarder when ports 514/6514 are not in use.
     if ss -tulpn | grep -E ":6?514\b" >/dev/null 2>&1; then
         log --info "Port 514 or 6514 is already in use. Skipping AMA forwarder install."
         return 0
     fi
     log --info "Port 514/6514 not in use. Installing Azure Sentinel Syslog forwarder (AMA)..."
-    local dir="${BASH_SOURCE%/*}"
-    dir="$(cd "${dir:-.}" && pwd)"
+    local dir
+    dir="$(mktemp -d)"
     ( cd "$dir" && wget -q -O Forwarder_AMA_installer.py "https://raw.githubusercontent.com/Azure/Azure-Sentinel/master/DataConnectors/Syslog/Forwarder_AMA_installer.py" )
-    python3 "$dir/Forwarder_AMA_installer.py" >> "$LOG_FILE" 2>&1
+    { python3 "$dir/Forwarder_AMA_installer.py"; } >>"$LOG_FILE" 2>&1 || true
     log --info "AMA forwarder install completed."
 }
 
@@ -140,14 +151,239 @@ detect_os() {
 }
 
 # -----------------------------------------------------------------------------
+# Logrotate and logrotate.timer (rsyslog logs, hourly)
+# -----------------------------------------------------------------------------
+
+install_logrotate_config() {
+    local ts backup_dir
+    ts=$(date +%Y%m%d%H%M%S)
+    backup_dir="/root/logrotate-backup-${ts}"
+    mkdir -p "$backup_dir"
+
+    for f in /etc/logrotate.d/all_logs /etc/logrotate.d/rsyslog; do
+        if [ -f "$f" ]; then
+            cp -a "$f" "$backup_dir/" || true
+            log --info "Backed up $f to $backup_dir"
+        fi
+    done
+    rm -f /etc/logrotate.d/all_logs 2>/dev/null || true
+
+    cat > /etc/logrotate.d/rsyslog <<'EOF'
+/var/log/messages
+/var/log/secure
+/var/log/cron
+/var/log/maillog
+/var/log/spooler {
+    hourly
+    maxsize 1G
+    rotate 48
+    missingok
+    notifempty
+    compress
+    delaycompress
+    dateext
+    dateformat -%Y%m%d%H
+    create 0640 root adm
+    sharedscripts
+    postrotate
+        /usr/bin/systemctl kill -s HUP rsyslog.service >/dev/null 2>&1 || true
+    endscript
+}
+EOF
+    log --info "Wrote /etc/logrotate.d/rsyslog (hourly, maxsize 1G, HUP postrotate)."
+
+    mkdir -p /etc/systemd/system/logrotate.timer.d
+    cat > /etc/systemd/system/logrotate.timer.d/hourly.conf <<'EOF'
+[Timer]
+OnCalendar=
+OnCalendar=hourly
+AccuracySec=1m
+EOF
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl restart logrotate.timer 2>/dev/null || true
+    log --info "Configured logrotate.timer for hourly runs."
+
+    local lr_debug
+    lr_debug=$(logrotate -d /etc/logrotate.conf 2>&1) || true
+    if echo "$lr_debug" | grep -qiE 'duplicate log entry|error:'; then
+        log --warn "logrotate -d reported possible problems; review output:"
+        echo "$lr_debug" | while read -r line; do log --warn "  $line"; done
+    fi
+}
+
+install_dnf_keepcache_false() {
+    [ -f /etc/dnf/dnf.conf ] || return 0
+    if grep -qE '^[[:space:]]*keepcache[[:space:]]*=' /etc/dnf/dnf.conf; then
+        sed -i 's/^[[:space:]]*keepcache[[:space:]]*=.*/keepcache=False/' /etc/dnf/dnf.conf
+    else
+        echo 'keepcache=False' >> /etc/dnf/dnf.conf
+    fi
+    log --info "Set keepcache=False in /etc/dnf/dnf.conf"
+}
+
+# -----------------------------------------------------------------------------
+# Host firewall: accept syslog on 514/tcp and 514/udp
+# -----------------------------------------------------------------------------
+# CIS Oracle Linux 9 images (2.0.x) load an nftables ruleset whose input policy is drop and which
+# accepts only SSH. Senders and the Azure load balancer probe (168.63.129.16) then get no answer
+# on 514 and the relay receives nothing, while tests sent from the host itself still pass.
+SYSLOG_PORTS="${SYSLOG_PORTS:-514}"
+NFT_SYSLOG_FILE=/etc/nftables/syslog-relay.nft
+NFT_BOOT_CONF=/etc/sysconfig/nftables.conf
+
+open_syslog_ports() {
+    local port proto
+    if command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld 2>/dev/null; then
+        for port in $SYSLOG_PORTS; do
+            for proto in tcp udp; do
+                firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null 2>&1 || true
+            done
+        done
+        firewall-cmd --reload >/dev/null 2>&1 || true
+        log --info "firewalld: opened ${SYSLOG_PORTS} tcp/udp."
+    fi
+
+    command -v nft &>/dev/null || return 0
+    nft list chain inet filter input &>/dev/null || return 0   # no inet filter input chain: nothing filters
+    mkdir -p "$(dirname "$NFT_SYSLOG_FILE")"
+    {
+        echo "# Syslog relay: accept syslog from senders and the Azure load balancer probe (bootstrap-syslog-enhanced)."
+        for port in $SYSLOG_PORTS; do
+            echo "add rule inet filter input tcp dport $port accept"
+            echo "add rule inet filter input udp dport $port accept"
+        done
+    } > "$NFT_SYSLOG_FILE"
+    chmod 0600 "$NFT_SYSLOG_FILE"
+    # Persist: the nftables service loads $NFT_BOOT_CONF at boot.
+    if [ -f "$NFT_BOOT_CONF" ] && ! grep -qF "$NFT_SYSLOG_FILE" "$NFT_BOOT_CONF"; then
+        echo "include \"$NFT_SYSLOG_FILE\"" >> "$NFT_BOOT_CONF"
+    fi
+    # Live: add only the rules that are missing.
+    for port in $SYSLOG_PORTS; do
+        for proto in tcp udp; do
+            if ! nft list chain inet filter input 2>/dev/null | grep -qE "${proto} dport ${port} accept"; then
+                nft add rule inet filter input "$proto" dport "$port" accept 2>/dev/null \
+                    || log --warn "nftables: could not add ${proto}/${port} rule."
+            fi
+        done
+    done
+    if nft -c -f "$NFT_BOOT_CONF" 2>/dev/null; then
+        log --info "nftables: ${SYSLOG_PORTS} tcp/udp accepted now and at boot ($NFT_SYSLOG_FILE)."
+    else
+        log --warn "nftables: $NFT_BOOT_CONF failed its syntax check; review it."
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# /boot: one kernel line, at most BOOT_KERNELS_KEEP versions
+# -----------------------------------------------------------------------------
+# Oracle Linux images ship two kernel lines (UEK, which boots, and the Red Hat compatible
+# kernel, which never does). installonly_limit counts each line separately and never removes
+# the running kernel, and relays are rarely rebooted, so /boot (794 MiB on the old image)
+# filled with six kernels. Keep only the line that is running, capped at BOOT_KERNELS_KEEP.
+
+BOOT_KERNELS_KEEP="${BOOT_KERNELS_KEEP:-2}"
+RHCK_PACKAGES="kernel kernel-core kernel-modules kernel-modules-core kernel-modules-extra"
+
+set_dnf_main_option() {
+    local key="$1" value="$2" f=/etc/dnf/dnf.conf
+    if grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$f"; then
+        sed -i -E "s|^[[:space:]]*${key}[[:space:]]*=.*|${key}=${value}|" "$f"
+    else
+        echo "${key}=${value}" >> "$f"
+    fi
+}
+
+running_uek() { [[ "$(uname -r)" == *uek* ]]; }
+
+vdo_in_use() {
+    lsblk -rno FSTYPE 2>/dev/null | grep -qx vdo && return 0
+    command -v dmsetup &>/dev/null && dmsetup ls --target vdo 2>/dev/null | grep -qv '^No devices'
+}
+
+install_dnf_kernel_policy() {
+    [ -f /etc/dnf/dnf.conf ] || return 0
+    set_dnf_main_option installonly_limit "$BOOT_KERNELS_KEEP"
+    if running_uek && ! vdo_in_use; then
+        local current pkg merged
+        current=$(sed -nE 's/^[[:space:]]*(excludepkgs|exclude)[[:space:]]*=[[:space:]]*(.*)/\2/p' /etc/dnf/dnf.conf | tail -1)
+        merged="$current"
+        for pkg in $RHCK_PACKAGES kmod-kvdo; do
+            [[ " $merged " == *" $pkg "* ]] || merged="${merged:+$merged }$pkg"
+        done
+        sed -i -E '/^[[:space:]]*exclude[[:space:]]*=/d' /etc/dnf/dnf.conf
+        set_dnf_main_option excludepkgs "$merged"
+        log --info "dnf: installonly_limit=$BOOT_KERNELS_KEEP; Red Hat compatible kernel excluded (UEK is running)."
+    else
+        log --info "dnf: installonly_limit=$BOOT_KERNELS_KEEP."
+    fi
+}
+
+prune_boot_kernels() {
+    command -v dnf &>/dev/null && command -v rpm &>/dev/null || return 0
+    local before after rhck plan dependents left old running
+    before=$(get_usage_percent /boot)
+
+    if running_uek; then
+        # shellcheck disable=SC2086
+        rhck=$(rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n' $RHCK_PACKAGES 2>/dev/null | grep -v 'not installed' || true)
+        if [ -n "$rhck" ]; then
+            if vdo_in_use; then
+                log --warn "/boot: VDO volume in use; keeping the Red Hat compatible kernel."
+            else
+                # shellcheck disable=SC2086
+                plan=$(dnf remove --assumeno --disableexcludes=main $rhck 2>&1 || true)
+                dependents=$(printf '%s\n' "$plan" | sed -n '/^Removing dependent packages:/,/^Transaction Summary/p' \
+                    | awk 'NF>=4 && $1!="Removing" && $1!="Transaction" {print $1}' | grep -vxE 'kmod-kvdo|vdo' || true)
+                if [ -n "$dependents" ]; then
+                    log --warn "/boot: removing the Red Hat compatible kernel would also remove: $(echo $dependents); skipped."
+                else
+                    # shellcheck disable=SC2086
+                    dnf -y remove --disableexcludes=main $rhck >>"$LOG_FILE" 2>&1 || true
+                    # shellcheck disable=SC2086
+                    left=$(rpm -q $RHCK_PACKAGES 2>/dev/null | grep -v 'not installed' || true)
+                    if [ -z "$left" ]; then
+                        log --info "/boot: removed unused Red Hat compatible kernels: $(echo $rhck)"
+                    else
+                        log --warn "/boot: Red Hat compatible kernels still installed: $(echo $left)"
+                    fi
+                fi
+            fi
+        fi
+    fi
+
+    # Keep the newest BOOT_KERNELS_KEEP versions of each kernel package, and always the running
+    # kernel. (dnf's own --oldinstallonly removed the fallback kernel in testing.)
+    running=$(uname -r); running=${running%.*}
+    old=$(dnf -q repoquery --installed --installonly --disableexcludes=main \
+        --latest-limit=-"$BOOT_KERNELS_KEEP" 2>/dev/null | grep -vF -- "$running" | grep -E '^kernel' || true)
+    if [ -n "$old" ]; then
+        # shellcheck disable=SC2086
+        if dnf -y remove --disableexcludes=main $old >>"$LOG_FILE" 2>&1; then
+            log --info "/boot: removed old kernels: $(echo $old)"
+        else
+            log --warn "/boot: removing old kernels failed: $(echo $old)"
+        fi
+    fi
+
+    # kdump builds its own initramfs per kernel and does not remove it with the kernel.
+    local img ver
+    for img in /boot/initramfs-*kdump.img; do
+        [ -f "$img" ] || continue
+        ver=${img#/boot/initramfs-}; ver=${ver%kdump.img}
+        if [ ! -d "/lib/modules/$ver" ]; then
+            rm -f "$img" && log --info "/boot: removed kdump image of removed kernel $ver"
+        fi
+    done
+    after=$(get_usage_percent /boot)
+    log --info "/boot: ${before}% -> ${after}% used (running $(uname -r))."
+}
+
+# -----------------------------------------------------------------------------
 # Cleanup jobs (one-time and cron)
 # -----------------------------------------------------------------------------
-# Prefer file creation time (birth time) over mtime so logs that failed to rotate
-# but kept growing still get cleaned when they're old by creation date.
+# Under /var/log: only delete rotated files by mtime; never touch live logs or audit/.
 
-# Delete files under $1 that are old by creation time (fallback: mtime) OR larger than $3 MiB.
-# Usage: delete_old_or_large_by_creation <dir> [days] [size_mb] [name_glob] [maxdepth]
-#   size_mb=0: don't use size. name_glob e.g. "*.log". maxdepth e.g. 1 for no recurse.
 delete_old_or_large_by_creation() {
     local dir="$1"
     local days="${2:-$CLEANUP_DAYS_AGO}"
@@ -174,48 +410,28 @@ delete_old_or_large_by_creation() {
     ' _ {} \; 2>/dev/null || true
 }
 
-run_cleanup_now() {
-    log --info "Running one-time cleanup: remove log files older than 3 days under /var/log (by creation time)."
-    delete_old_or_large_by_creation /var/log "$CLEANUP_DAYS_LOG" 0
-    log --info "One-time cleanup finished."
+# Delete only rotated filenames under /var/log (not audit), by mtime.
+delete_rotated_var_log_by_mtime() {
+    local days="${1:-$CLEANUP_DAYS_LOG}"
+    [ -d /var/log ] || return 0
+    find /var/log -path /var/log/audit -prune -o -type f -regextype posix-extended \
+        -regex '.*/[^/]+(-[0-9]{8}([0-9]{2})?(\.gz)?|\.[0-9]+(\.gz)?)$' \
+        -mtime +"$days" -print -delete 2>/dev/null | while read -r f; do
+        log --info "[cleanup] Removed old rotated log: $f"
+    done || true
 }
 
-# --- Common (all systems): AMA, journal, /var/log, audit, rsyslog state, tmp ---
-# Remove only files that are old (by creation time) OR large (never wipe entire dirs).
 cleanup_ama() {
-    log --info "[cleanup] Azure Monitor Agent (events, log, cache) - old or large files only (by creation time)."
-    for base in /var/opt/microsoft/azuremonitoragent/events /var/opt/microsoft/azuremonitoragent/log /var/lib/microsoft/azuremonitoragent; do
-        delete_old_or_large_by_creation "$base" "$CLEANUP_DAYS_AGO" "$CLEANUP_LARGE_MB"
-    done
+    log --info "[cleanup] Azure Monitor Agent (events, log, cache) - old or large files only."
+    # Only the agent's own logs. events/ is the upload buffer (deleting it drops Sentinel data)
+    # and /var/lib/microsoft/azuremonitoragent is agent state.
+    delete_old_or_large_by_creation /var/opt/microsoft/azuremonitoragent/log "$CLEANUP_DAYS_AGO" "$CLEANUP_LARGE_MB"
 }
 
 cleanup_journal_and_var_log() {
-    log --info "[cleanup] systemd journal and /var/log rotated/old files only (by creation time)."
+    log --info "[cleanup] systemd journal vacuum and rotated /var/log files (mtime only)."
     journalctl --vacuum-time=2weeks --vacuum-size=500M 2>/dev/null || true
-    delete_old_or_large_by_creation /var/log 14 0 "*.log.*"
-    delete_old_or_large_by_creation /var/log "$CLEANUP_DAYS_LOG" 0
-    # dateext-style rotated logs (e.g. messages-20240315) - by creation time
-    local cutoff
-    cutoff=$(date -d "${CLEANUP_DAYS_AGO} days ago" +%s 2>/dev/null) || cutoff=$(($(date +%s) - CLEANUP_DAYS_AGO * 86400))
-    export _cleanup_cutoff="$cutoff"
-    find /var/log -type f -regextype posix-extended -regex '.*-[0-9]{8}([0-9]{2})?(\.[0-9]+)?(\.gz)?$' -exec sh -c '
-        bt=$(stat -c %W "$1" 2>/dev/null); mt=$(stat -c %Y "$1" 2>/dev/null)
-        [ -z "$bt" ] || [ "$bt" = "0" ] && ts="$mt" || ts="$bt"
-        [ -n "$ts" ] && [ "$ts" -lt "$_cleanup_cutoff" ] 2>/dev/null && rm -f "$1"
-    ' _ {} \; 2>/dev/null || true
-}
-
-cleanup_audit_logs() {
-    log --info "[cleanup] Audit logs (old rotated/archived, by creation time)."
-    [ -d /var/log/audit ] || return 0
-    delete_old_or_large_by_creation /var/log/audit 14 0 "audit.log.*"
-    delete_old_or_large_by_creation /var/log/audit "$CLEANUP_DAYS_AGO" 0 "*.old"
-}
-
-cleanup_rsyslog_state() {
-    log --info "[cleanup] rsyslog imjournal state - only if old or large (by creation time)."
-    [ -d /var/lib/rsyslog ] || return 0
-    delete_old_or_large_by_creation /var/lib/rsyslog "$CLEANUP_DAYS_AGO" "$CLEANUP_LARGE_MB" "imjournal.state*" 1
+    delete_rotated_var_log_by_mtime "$CLEANUP_DAYS_AGO"
 }
 
 cleanup_tmp() {
@@ -224,11 +440,9 @@ cleanup_tmp() {
     delete_old_or_large_by_creation /var/tmp "$CLEANUP_DAYS_AGO" 0
 }
 
-# --- /boot: remove old kernel packages (RPM only; never delete files directly) ---
 cleanup_boot() {
     local keep="${1:-$KEEP_KERNELS}"
     [ -d /boot ] || return 0
-    # Prefer dnf (RHEL/OL 8+); fall back to package-cleanup (yum-utils).
     if command -v dnf &>/dev/null; then
         log --info "[cleanup] /boot: Removing old kernels via dnf installonly (keeping $keep newest)."
         local to_remove
@@ -246,9 +460,8 @@ cleanup_boot() {
     fi
 }
 
-# --- RPM (Oracle Linux, RHEL, CentOS, Fedora): DNF/YUM, Uptrack/Ksplice, /boot ---
 cleanup_rpm() {
-    log --info "[cleanup] RPM: DNF/YUM package cache - official clean + old/large files only (by creation time)."
+    log --info "[cleanup] RPM: DNF/YUM package cache - official clean + old/large files only."
     dnf clean all 2>/dev/null || true
     yum clean all 2>/dev/null || true
     for cache in /var/cache/dnf /var/cache/yum; do
@@ -264,16 +477,15 @@ cleanup_rpm() {
     cleanup_boot
 }
 
-# --- Debian/Ubuntu: APT, Snap ---
 cleanup_debian() {
-    log --info "[cleanup] Debian: APT - official clean + old files in cache/lists only (by creation time)."
+    log --info "[cleanup] Debian: APT - official clean + old files in cache/lists only."
     apt-get clean 2>/dev/null || true
     apt-get -y autoremove 2>/dev/null || true
     delete_old_or_large_by_creation /var/cache/apt/archives "$CLEANUP_DAYS_AGO" 0
     delete_old_or_large_by_creation /var/lib/apt/lists "$CLEANUP_DAYS_AGO" 0
 
     if command -v snap &>/dev/null; then
-        log --info "[cleanup] Debian: Snap - disabled revisions only; cache old/large files only (by creation time)."
+        log --info "[cleanup] Debian: Snap - disabled revisions only; cache old/large files only."
         LANG=C snap list --all 2>/dev/null | awk '/disabled/{print $1, $3}' | while read -r snap rev; do
             [ -n "$snap" ] && snap remove "$snap" --revision="$rev" 2>/dev/null || true
         done
@@ -281,10 +493,9 @@ cleanup_debian() {
     fi
 }
 
-# --- Optional: sysstat (sar), Docker, other known space hogs ---
 cleanup_sysstat_sa() {
     if [ -d /var/log/sa ]; then
-        log --info "[cleanup] Sysstat/sar data (keep last 7 days by creation time)."
+        log --info "[cleanup] Sysstat/sar data (keep last 7 days)."
         delete_old_or_large_by_creation /var/log/sa "$CLEANUP_DAYS_AGO" 0 "sa[0-9]*"
         delete_old_or_large_by_creation /var/log/sa "$CLEANUP_DAYS_AGO" 0 "sar[0-9]*"
     fi
@@ -298,22 +509,19 @@ cleanup_docker_optional() {
 }
 
 cleanup_other_known_dirs() {
-    # Azure/waagent logs and caches - old files only (by creation time)
     delete_old_or_large_by_creation /var/log/azure "$CLEANUP_DAYS_AGO" 0
     rm -f /var/log/waagent.log.1 /var/log/waagent.log.2 2>/dev/null || true
-    delete_old_or_large_by_creation /var/lib/waagent "$CLEANUP_DAYS_AGO" 0
+    # Never clean /var/lib/waagent: it holds the guest agent's state (provisioned marker,
+    # certificates, goal state). Deleting it leaves the agent stuck on its next restart.
     delete_old_or_large_by_creation /var/crash 14 0
 }
 
-# Full disk cleanup: OS-aware and covers RPM, Debian, and common logging culprits.
 run_disk_cleanup_now() {
-    log --info "Running full disk cleanup (OS-aware: RPM/Debian, AMA, journal, logs, audit, tmp, snap, etc.)."
+    log --info "Running full disk cleanup (OS-aware: RPM/Debian, AMA, journal, logs, tmp, snap, etc.)."
     detect_os
 
     cleanup_ama
     cleanup_journal_and_var_log
-    cleanup_audit_logs
-    cleanup_rsyslog_state
     cleanup_tmp
     cleanup_sysstat_sa
     cleanup_other_known_dirs
@@ -321,7 +529,6 @@ run_disk_cleanup_now() {
     "$IS_RPM" && cleanup_rpm
     "$IS_DEBIAN" && cleanup_debian
 
-    # Optional aggressive (can be enabled via env or flag later)
     if [ "${CLEANUP_DOCKER:-0}" = "1" ]; then
         cleanup_docker_optional
     fi
@@ -329,7 +536,6 @@ run_disk_cleanup_now() {
     log --info "Disk cleanup finished."
 }
 
-# Optional: restart services after disk cleanup to recover from full-disk state.
 restart_services_after_cleanup() {
     log --info "Restarting services after disk cleanup."
     systemctl restart rsyslog 2>/dev/null || true
@@ -348,93 +554,258 @@ restart_services_after_cleanup() {
 }
 
 # -----------------------------------------------------------------------------
-# Emergency fail-safe: if root filesystem usage exceeds threshold, run cleanup + restart
+# Maintenance (--maintenance cron target)
+# -----------------------------------------------------------------------------
+
+run_maintenance() {
+    log --info "Nightly maintenance started."
+    detect_os
+    local rsyslog_before="" rsyslog_after="" restart_rsyslog=false
+
+    if command -v rpm &>/dev/null; then
+        rsyslog_before=$(rpm -q rsyslog 2>/dev/null || true)
+    fi
+
+    if "$IS_RPM"; then
+        # Make room in /boot first: a kernel update cannot install into a full /boot.
+        install_dnf_kernel_policy
+        prune_boot_kernels
+        if ! dnf -y upgrade --refresh >>"$LOG_FILE" 2>&1; then
+            log --warn "dnf upgrade --refresh failed (continuing with cache clean and journal vacuum)."
+        fi
+        prune_boot_kernels
+        dnf clean packages 2>/dev/null || true
+        if [ -x /usr/sbin/uptrack-upgrade ]; then
+            /usr/sbin/uptrack-upgrade --cleanup 2>/dev/null || true
+        fi
+    elif "$IS_DEBIAN"; then
+        apt-get -qq update 2>/dev/null || log --warn "apt-get update failed."
+        if ! apt-get -y -qq upgrade >>"$LOG_FILE" 2>&1; then
+            log --warn "apt-get upgrade failed (continuing with clean and journal vacuum)."
+        fi
+        apt-get -y autoremove 2>/dev/null || true
+        apt-get clean 2>/dev/null || true
+    fi
+
+    journalctl --vacuum-time=7d --vacuum-size=100M 2>/dev/null || true
+
+    if command -v rpm &>/dev/null; then
+        rsyslog_after=$(rpm -q rsyslog 2>/dev/null || true)
+        if [ -n "$rsyslog_before" ] && [ -n "$rsyslog_after" ] && [ "$rsyslog_before" != "$rsyslog_after" ]; then
+            restart_rsyslog=true
+        fi
+    fi
+
+    if "$restart_rsyslog"; then
+        log --info "rsyslog package changed ($rsyslog_before -> $rsyslog_after); restarting rsyslog."
+        systemctl restart rsyslog 2>/dev/null || true
+    fi
+
+    log --info "Nightly maintenance finished."
+}
+
+# -----------------------------------------------------------------------------
+# AMA watchdog (--ama-watchdog cron target)
+# -----------------------------------------------------------------------------
+
+run_ama_watchdog() {
+    local need_restart=false
+    if ! systemctl is-active --quiet azuremonitoragent 2>/dev/null; then
+        log --warn "AMA watchdog: azuremonitoragent is not active."
+        need_restart=true
+    elif ! ss -ltn 'sport = :28330' 2>/dev/null | grep -q ':28330'; then
+        log --warn "AMA watchdog: nothing listening on 127.0.0.1:28330."
+        need_restart=true
+    fi
+    if "$need_restart"; then
+        log --info "AMA watchdog: restarting azuremonitoragent."
+        systemctl restart azuremonitoragent 2>/dev/null || true
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Emergency fail-safe: monitor key mounts; special handling for /var/log
 # -----------------------------------------------------------------------------
 
 DISK_THRESHOLD_PERCENT="${DISK_THRESHOLD_PERCENT:-85}"
+# Last resort only: above this, rotated messages-* files are truncated (security logs are lost).
+VARLOG_TRUNCATE_PERCENT="${VARLOG_TRUNCATE_PERCENT:-95}"
 
-get_root_usage_percent() {
+get_usage_percent() {
+    local mount="$1"
     local pct
-    pct=$(df -P / 2>/dev/null | awk 'NR==2 {gsub(/%/,""); print $5}')
+    pct=$(df -P "$mount" 2>/dev/null | awk 'NR==2 {gsub(/%/,""); print $5}')
     echo "${pct:-0}"
 }
 
-run_emergency_cleanup_if_needed() {
+# Deduplicated list of mount points to watch (by filesystem device).
+get_monitor_mounts() {
+    local candidates=("/" "/var/log" "/var" "/boot")
+    local m dev
+    declare -A _seen_fs=()
+    for m in "${candidates[@]}"; do
+        [ -e "$m" ] || continue
+        dev=$(df -P "$m" 2>/dev/null | awk 'NR==2 {print $1}')
+        [ -z "$dev" ] && continue
+        if [ -z "${_seen_fs[$dev]+x}" ]; then
+            _seen_fs[$dev]=1
+            echo "$m"
+        fi
+    done
+}
+
+emergency_var_log_mount_actions() {
+    local mount="/var/log"
     local usage
-    usage=$(get_root_usage_percent)
-    if [ -z "$usage" ] || [ "$usage" -lt "$DISK_THRESHOLD_PERCENT" ]; then
+    usage=$(get_usage_percent "$mount")
+    log --warn "FAIL-SAFE: /var/log filesystem at ${usage}% — running logrotate and rotated-file truncation."
+
+    # Wait for a running logrotate (timer) so the forced run does not hit the state-file lock.
+    for _ in $(seq 1 120); do case "$(systemctl show -p ActiveState --value logrotate.service 2>/dev/null)" in active|activating|reloading) ;; *) break ;; esac; sleep 5; done
+    logrotate -f /etc/logrotate.d/rsyslog 2>/dev/null || true
+    usage=$(get_usage_percent "$mount")
+
+    local oldest fsize
+    while [ -n "$usage" ] && [ "$usage" -ge "$VARLOG_TRUNCATE_PERCENT" ]; do
+        oldest=$(find /var/log -maxdepth 1 -type f -regextype posix-extended \
+            -regex '.*/messages(-[0-9]{8}([0-9]{2})?|\..*)(\.gz)?$' ! -name 'messages-emergency-*' \
+            -printf '%T@ %p\n' 2>/dev/null | sort -n | head -1 | cut -d' ' -f2-)
+        [ -z "$oldest" ] && break
+        [ "$oldest" = "/var/log/messages" ] && break
+        fsize=$(stat -c %s "$oldest" 2>/dev/null || echo 0)
+        truncate -s 0 "$oldest" 2>/dev/null || rm -f "$oldest" 2>/dev/null || true
+        log --warn "FAIL-SAFE: truncated $oldest (was ${fsize} bytes)"
+        usage=$(get_usage_percent "$mount")
+    done
+
+    if [ -f /var/log/messages ]; then
+        local msg_size fs_blocks fs_bytes msg_pct
+        msg_size=$(stat -c %s /var/log/messages 2>/dev/null || echo 0)
+        fs_blocks=$(df -P /var/log 2>/dev/null | awk 'NR==2 {print $2}')
+        fs_bytes=$((fs_blocks * 1024))
+        if [ "$fs_bytes" -gt 0 ]; then
+            msg_pct=$((msg_size * 100 / fs_bytes))
+            if [ "$msg_pct" -ge 50 ] && [ "$(get_usage_percent /var/log)" -ge "$VARLOG_TRUNCATE_PERCENT" ]; then
+                local emerg_file
+                emerg_file="/var/log/messages-emergency-$(date +%Y%m%d%H)"
+                log --warn "FAIL-SAFE: live /var/log/messages is ${msg_pct}% of filesystem; saving tail 1GiB to $emerg_file and truncating."
+                tail -c 1073741824 /var/log/messages >"$emerg_file" 2>/dev/null || true
+                truncate -s 0 /var/log/messages 2>/dev/null || true
+                /usr/bin/systemctl kill -s HUP rsyslog.service >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+}
+
+mounts_above_threshold() {
+    local mount usage
+    while IFS= read -r mount; do
+        [ -z "$mount" ] && continue
+        [ "$mount" = "/boot" ] && continue   # a service restart cannot free /boot
+        usage=$(get_usage_percent "$mount")
+        if [ -n "$usage" ] && [ "$usage" -ge "$DISK_THRESHOLD_PERCENT" ]; then
+            return 0
+        fi
+    done < <(get_monitor_mounts)
+    return 1
+}
+
+run_emergency_cleanup_if_needed() {
+    local any_high=false
+    local mount usage vl_usage
+
+    while IFS= read -r mount; do
+        [ -z "$mount" ] && continue
+        usage=$(get_usage_percent "$mount")
+        if [ -n "$usage" ] && [ "$usage" -ge "$DISK_THRESHOLD_PERCENT" ]; then
+            any_high=true
+            log --warn "FAIL-SAFE: $mount at ${usage}% (threshold ${DISK_THRESHOLD_PERCENT}%)."
+        fi
+    done < <(get_monitor_mounts)
+
+    if ! "$any_high"; then
         return 0
     fi
-    log --warn "FAIL-SAFE: root filesystem at ${usage}% (threshold ${DISK_THRESHOLD_PERCENT}%). Running aggressive cleanup."
+
+    vl_usage=$(get_usage_percent "/var/log")
+    if [ -n "$vl_usage" ] && [ "$vl_usage" -ge "$DISK_THRESHOLD_PERCENT" ]; then
+        emergency_var_log_mount_actions
+    fi
+
+    if [ "$(get_usage_percent /boot)" -ge "$DISK_THRESHOLD_PERCENT" ]; then
+        log --warn "FAIL-SAFE: /boot at $(get_usage_percent /boot)% — removing old and unused kernels."
+        install_dnf_kernel_policy
+        prune_boot_kernels
+    fi
+
+    log --warn "FAIL-SAFE: running general disk cleanup."
     run_disk_cleanup_now
-    # Aggressive journal shrink if still high
     journalctl --vacuum-time=7d --vacuum-size=100M 2>/dev/null || true
-    usage=$(get_root_usage_percent)
-    if [ -n "$usage" ] && [ "$usage" -ge "$DISK_THRESHOLD_PERCENT" ]; then
-        log --warn "FAIL-SAFE: still at ${usage}%. Restarting services to release handles and retry."
+
+    if mounts_above_threshold; then
+        log --warn "FAIL-SAFE: restarting services to release handles."
         restart_services_after_cleanup
     fi
-    log --info "FAIL-SAFE: emergency cleanup completed. Current usage: $(get_root_usage_percent)%"
-}
-
-install_cleanup_cron_jobs() {
-    log --info "Creating CRON job to delete logs older than 3 days."
-    add_cron_job_if_not_exists --cron-string "0 */4 * * *" \
-        --command "/usr/bin/find /var/log -type f -mtime +3 -exec rm -f {} \;"
-
-    log --info "Creating CRON job for dated log cleanup."
-    add_cron_job_if_not_exists --cron-string "0 */4 * * *" \
-        --command "/usr/bin/find /var/log -type f -exec bash -c 'file={}; suffix=\${file##*-}; cutoff=\$(date -d \"3 days ago\" +%Y%m%d%H); [[ \$suffix =~ ^[0-9]{10}\$ && \$suffix < \$cutoff ]] && rm -f \"\$file\"' \;"
+    log --info "FAIL-SAFE: emergency pass completed."
 }
 
 # -----------------------------------------------------------------------------
-# Maintenance and agent cron jobs
+# Cron: legacy root crontab cleanup + /etc/cron.d/bootstrap-syslog-enhanced
 # -----------------------------------------------------------------------------
 
-# Nightly maintenance: OS-aware (dnf vs apt), journal vacuum, rsyslog state, restart rsyslog.
-install_maintenance_cron_jobs() {
-    local script_path
-    script_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-    detect_os
-
-    if "$IS_DEBIAN"; then
-        log --info "Creating CRON job for nightly maintenance (Debian/APT)."
-        add_cron_job_if_not_exists --cron-string "0 3 * * *" \
-            --command "apt-get -qq update && apt-get -y -qq upgrade && apt-get -y autoremove && apt-get clean && journalctl --vacuum-time=7d --vacuum-size=100M 2>/dev/null; rm -f /var/lib/rsyslog/imjournal.state* 2>/dev/null; systemctl restart rsyslog >> /var/log/maintenance.log 2>&1"
+remove_legacy_cron_jobs() {
+    local current filtered
+    current=$(crontab -l 2>/dev/null) || return 0
+    filtered=$(printf '%s\n' "$current" | grep -v -F 'find /var/log -type f -mtime +3' \
+        | grep -v -F 'find /var/log -type f -exec bash' \
+        | grep -v -F 'systemctl restart azuremonitoragent' \
+        | grep -v -F 'dnf -y update --refresh' \
+        | grep -v -F '/usr/bin/dnf -y update --refresh' \
+        | grep -v -F 'apt-get -qq update && apt-get -y -qq upgrade' \
+        | grep -v -F 'bootstrap-syslog-enhanced' \
+        | grep -v -F 'dnf clean packages' \
+        | grep -v -F '# Nightly updates; the package cache is cleared' \
+        | grep -v '/var/log/maintenance.log' || true)
+    if [ "$(printf '%s\n' "$current" | grep -c . || true)" != "$(printf '%s\n' "$filtered" | grep -c . || true)" ]; then
+        printf '%s\n' "$filtered" | crontab -
+        log --info "Removed legacy entries from root crontab."
     else
-        log --info "Creating CRON job for nightly maintenance (RPM/DNF)."
-        add_cron_job_if_not_exists --cron-string "0 3 * * *" \
-            --command "/usr/bin/dnf -y update --refresh && /usr/bin/dnf -y upgrade && /usr/bin/dnf clean all && /usr/bin/journalctl --vacuum-time=7d --vacuum-size=100M && rm -f /var/lib/rsyslog/imjournal.state* && systemctl restart rsyslog >> /var/log/maintenance.log 2>&1"
+        log --info "No legacy root crontab entries to remove."
     fi
-
-    log --info "Creating CRON job to restart the Azure Monitor agent periodically."
-    add_cron_job_if_not_exists --cron-string "*/15 * * * *" \
-        --command "/bin/systemctl restart azuremonitoragent 2>/dev/null || true"
 }
 
-# Daily disk cleanup (full OS-aware cleanup).
-install_disk_cleanup_cron_job() {
-    local script_path
-    script_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-    log --info "Creating CRON job for daily disk cleanup (RPM/Debian, AMA, journal, logs, etc.)."
-    add_cron_job_if_not_exists --cron-string "0 2 * * *" \
-        --command "\"$script_path\" --disk-cleanup >> $LOG_FILE 2>&1"
+install_ama_watchdog() {
+    # Cron invokes $INSTALLED_SCRIPT --ama-watchdog (see install_cron_d_file).
+    log --info "AMA watchdog: cron will run --ama-watchdog every 15 minutes."
 }
 
-# Fail-safe: every 6 hours check disk usage; if above threshold run emergency cleanup.
-install_emergency_cron_job() {
-    local script_path
-    script_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
-    log --info "Creating CRON job for emergency disk fail-safe (every 6h, threshold ${DISK_THRESHOLD_PERCENT}%)."
-    add_cron_job_if_not_exists --cron-string "30 */6 * * *" \
-        --command "\"$script_path\" --emergency >> $LOG_FILE 2>&1"
+install_cron_d_file() {
+    local s="$INSTALLED_SCRIPT"
+    install_ama_watchdog
+    cat > /etc/cron.d/bootstrap-syslog-enhanced <<EOF
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Disk cleanup (daily)
+0 2 * * * root $s --disk-cleanup $CRON_LOGGER_PIPE
+
+# Nightly maintenance
+0 3 * * * root $s --maintenance $CRON_LOGGER_PIPE
+
+# Emergency disk check (every 6 hours)
+30 */6 * * * root $s --emergency $CRON_LOGGER_PIPE
+
+# AMA watchdog (restart only if agent down or port 28330 not listening)
+*/15 * * * * root $s --ama-watchdog $CRON_LOGGER_PIPE
+EOF
+    chmod 0644 /etc/cron.d/bootstrap-syslog-enhanced
+    log --info "Installed /etc/cron.d/bootstrap-syslog-enhanced"
 }
 
 enable_crond() {
     if ! command -v systemctl &>/dev/null; then
         return 0
     fi
-    # Debian/Ubuntu use cron.service; RPM uses crond.service
     if systemctl list-units --type=service 2>/dev/null | grep -q 'cron\.service'; then
         systemctl enable cron 2>/dev/null || true
         systemctl start cron 2>/dev/null || true
@@ -447,59 +818,110 @@ enable_crond() {
 }
 
 # -----------------------------------------------------------------------------
+# Fix-existing hosts (no AMA reinstall)
+# -----------------------------------------------------------------------------
+
+# The old cleanup deleted /var/lib/waagent/provisioned. Without it the guest agent treats
+# the VM as new on restart and waits forever for ovf-env.xml. Recreate it with the value the
+# agent writes itself: the SMBIOS UUID with its first three groups byte-swapped.
+ensure_waagent_provisioned_marker() {
+    local f=/var/lib/waagent/provisioned uuid a b c d e
+    [ -d /var/lib/waagent ] || return 0
+    [ -f "$f" ] && return 0
+    [ -r /sys/class/dmi/id/product_uuid ] || { log --warn "waagent: no SMBIOS UUID; cannot restore $f"; return 0; }
+    uuid=$(tr 'A-F' 'a-f' < /sys/class/dmi/id/product_uuid)
+    IFS=- read -r a b c d e <<< "$uuid"
+    _swap() { echo "$1" | sed -E 's/(..)/\1 /g' | awk '{for(i=NF;i>0;i--) printf "%s",$i}'; }
+    printf '%s' "$(_swap "$a")-$(_swap "$b")-$(_swap "$c")-$d-$e" > "$f" && chmod 0644 "$f"
+    log --warn "waagent: restored missing $f (deleted by an earlier cleanup)."
+}
+
+run_fix_existing() {
+    log --info "--fix-existing: logrotate, cron, dnf keepcache, disk check (no AMA reinstall)."
+    install_script_to_sbin
+    ensure_waagent_provisioned_marker
+    open_syslog_ports
+    install_logrotate_config
+    remove_legacy_cron_jobs
+    install_cron_d_file
+    install_dnf_keepcache_false
+    install_dnf_kernel_policy
+    prune_boot_kernels
+    enable_crond
+    run_emergency_cleanup_if_needed
+    log --info "--fix-existing completed."
+}
+
+# -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
 
 usage() {
     echo "Usage: $0 [options]"
     echo ""
-    echo "Installs CEF/Syslog collector (when ports 514/6514 are free), sets log cleanup"
-    echo "jobs (RPM + Debian aware), and configures cron jobs including emergency fail-safe."
+    echo "Installs CEF/Syslog or AMA forwarder (when ports 514/6514 are free), hourly"
+    echo "rsyslog logrotate with HUP, cron.d maintenance/watchdog/emergency jobs, and"
+    echo "disk fail-safes for syslog relays (rsyslog -> AMA on 127.0.0.1:28330)."
     echo ""
     echo "Options:"
-    echo "  --cef              Use CEF collector (requires WORKSPACE_ID and PRIMARY_KEY env vars)."
-    echo "  --ama              Use Azure Sentinel Syslog AMA forwarder (default if no --cef)."
-    echo "  --disk-cleanup     Only run full disk cleanup (OS-aware: RPM/Debian, AMA, journal, audit, snap, etc.)."
-    echo "  --restart-services After --disk-cleanup, restart key services (for recovery)."
-    echo "  --emergency        Check root fs usage; if above DISK_THRESHOLD_PERCENT (default 85), run cleanup + optional restart."
+    echo "  --cef              Use CEF collector (requires WORKSPACE_ID and PRIMARY_KEY)."
+    echo "  --ama              Use Azure Sentinel Syslog AMA forwarder (default)."
+    echo "  --fix-existing     On an installed host: open 514 in the host firewall, logrotate, cron.d, dnf keepcache, /boot kernel cap, disk check (no AMA reinstall)."
+    echo "  --disk-cleanup     Run full disk cleanup only."
+    echo "  --restart-services After --disk-cleanup, restart key services."
+    echo "  --maintenance      Nightly maintenance (dnf/apt, always clean packages cache, journal vacuum)."
+    echo "  --ama-watchdog     Restart AMA only if inactive or port 28330 is not listening."
+    echo "  --emergency        Check monitored mounts; if above threshold, run fail-safe cleanup."
     echo "  -h                 Show this help."
     echo ""
     echo "Environment:"
-    echo "  DISK_THRESHOLD_PERCENT  Trigger emergency cleanup when root usage exceeds this (default: 85)."
-    echo "  CLEANUP_DOCKER=1        When set, include docker prune (only resources older than 7d) in disk cleanup."
-    echo "  CLEANUP_DAYS_AGO       Remove files older than N days in cache/agent dirs (default: 7)."
-    echo "  CLEANUP_DAYS_LOG      Remove /var/log files older than N days (default: 3)."
-    echo "  CLEANUP_LARGE_MB      Remove files larger than N MiB in agent/cache dirs (default: 100)."
-    echo "  KEEP_KERNELS         On RPM: keep this many newest kernels; remove rest from /boot (default: 2)."
-    echo ""
-    echo "Examples:"
-    echo "  WORKSPACE_ID=... PRIMARY_KEY=... $0 --cef"
-    echo "  $0 --ama"
-    echo "  $0 --disk-cleanup                  # cron; full cleanup only"
-    echo "  $0 --disk-cleanup --restart-services   # manual recovery after full disk"
-    echo "  $0 --emergency                     # cron; run only if disk above threshold"
+    echo "  DISK_THRESHOLD_PERCENT  Emergency trigger (default: 85)."
+    echo "  VARLOG_TRUNCATE_PERCENT Last resort: truncate rotated messages-* above this /var/log usage (default: 95)."
+    echo "  CLEANUP_DOCKER=1        Include docker prune in disk cleanup."
+    echo "  CLEANUP_DAYS_AGO        Cache/agent dirs retention days (default: 7)."
+    echo "  CLEANUP_DAYS_LOG        Rotated /var/log retention by mtime (default: 3)."
+    echo "  CLEANUP_LARGE_MB        Large-file threshold in agent/cache dirs (default: 100)."
+    echo "  KEEP_KERNELS            RPM kernels to keep on /boot (default: 2)."
 }
 
 main() {
     require_root
+    init_log_file_dir
+
     local use_cef=false
     local use_ama=true
     local disk_cleanup_only=false
     local restart_after_cleanup=false
     local emergency_only=false
+    local maintenance_only=false
+    local ama_watchdog_only=false
+    local fix_existing=false
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --cef) use_cef=true; use_ama=false ;;
             --ama) use_ama=true; use_cef=false ;;
+            --fix-existing) fix_existing=true ;;
             --disk-cleanup) disk_cleanup_only=true ;;
             --restart-services) restart_after_cleanup=true ;;
+            --maintenance) maintenance_only=true ;;
+            --ama-watchdog) ama_watchdog_only=true ;;
             --emergency) emergency_only=true ;;
             -h|--help) usage; exit 0 ;;
             *) log --warn "Unknown option: $1" ;;
         esac
         shift
     done
+
+    if "$ama_watchdog_only"; then
+        run_ama_watchdog
+        return 0
+    fi
+
+    if "$maintenance_only"; then
+        run_maintenance
+        return 0
+    fi
 
     if "$emergency_only"; then
         log --info "Emergency fail-safe check (threshold ${DISK_THRESHOLD_PERCENT}%)."
@@ -515,21 +937,31 @@ main() {
         return 0
     fi
 
-    log --info "bootstrap-syslog-enhanced.sh started."
+    if "$fix_existing"; then
+        run_fix_existing
+        return 0
+    fi
+
+    log --info "bootstrap-syslog-enhanced.sh started (cef=$use_cef ama=$use_ama)."
+
+    install_script_to_sbin
 
     if "$use_cef"; then
         install_cef_collector
-    else
+    elif "$use_ama"; then
         install_ama_forwarder
     fi
+    open_syslog_ports
 
-    run_cleanup_now
     run_disk_cleanup_now
-    install_cleanup_cron_jobs
-    install_maintenance_cron_jobs
-    install_disk_cleanup_cron_job
-    install_emergency_cron_job
+    install_logrotate_config
+    remove_legacy_cron_jobs
+    install_cron_d_file
+    install_dnf_keepcache_false
+    install_dnf_kernel_policy
+    prune_boot_kernels
     enable_crond
+    run_emergency_cleanup_if_needed
 
     log --info "bootstrap-syslog-enhanced.sh completed."
 }

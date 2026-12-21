@@ -1,23 +1,33 @@
 # Example inventory for bootstrap_syslog_enhanced playbook.
-# Copy to inventory.yml and set your host(s). Use -i inventory.yml when running the playbook.
+# Copy to inventory.yml and adjust host vars. Requires Azure Bastion + Entra ID SSH (see README.md).
 #
 # ansible-playbook -i inventory.yml bootstrap_syslog_enhanced.yml
-# ansible-playbook -i inventory.yml bootstrap_syslog_enhanced.yml -e "collector_type=cef" -e "workspace_id=YOUR_ID" -e "primary_key=YOUR_KEY"
 
 all:
   children:
     syslog_servers:
       hosts:
-        vmss-syslog-security-prod-use1-002000001:
-          ansible_host: 10.0.0.5   # optional if DNS/resolvable
-        # vmss-syslog-002:
-        #   ansible_host: 10.0.0.6
+        syslog-relay-01:
+          ansible_host: 127.0.0.1
+          ansible_port: 10022
+          ansible_user: admin@example.com
+          ansible_ssh_private_key_file: "{{ playbook_dir }}/bastion-ssh/id_rsa"
+          ansible_ssh_common_args: >-
+            -o CertificateFile={{ playbook_dir }}/bastion-ssh/id_rsa.pub-aadcert.pub
+            -o StrictHostKeyChecking=accept-new
+        syslog-relay-02:
+          ansible_host: 127.0.0.1
+          ansible_port: 10023
+          ansible_user: admin@example.com
+          ansible_ssh_private_key_file: "{{ playbook_dir }}/bastion-ssh/id_rsa"
+          ansible_ssh_common_args: >-
+            -o CertificateFile={{ playbook_dir }}/bastion-ssh/id_rsa.pub-aadcert.pub
+            -o StrictHostKeyChecking=accept-new
       vars:
+        ansible_python_interpreter: /usr/bin/python3
+        bootstrap_mode: fix_existing
         collector_type: ama
-        # For CEF only (uncomment and use vault or -e for secrets):
-        # collector_type: cef
-        # workspace_id: "{{ vault_workspace_id }}"
-        # primary_key: "{{ vault_primary_key }}"
         disk_threshold_percent: 85
+        varlog_truncate_percent: 95
         keep_kernels: 2
         dnf_installonly_limit: 2

@@ -1,0 +1,20 @@
+---
+# Defaults for bootstrap_syslog_enhanced (override in group_vars/syslog_servers.yml or host vars).
+# Inventory-facing names match bootstrap-syslog-enhanced.sh environment variables.
+
+bootstrap_mode: fix_existing
+collector_type: ama
+workspace_id: ""
+primary_key: ""
+
+bootstrap_script_src: "{{ playbook_dir }}/../bootstrap-syslog-enhanced.sh"
+bootstrap_script_dest: /usr/local/sbin/bootstrap-syslog-enhanced.sh
+
+disk_threshold_percent: 85
+varlog_truncate_percent: 95
+keep_kernels: 2
+cleanup_days_ago: 7
+cleanup_days_log: 3
+cleanup_large_mb: 100
+cleanup_docker: 0
+dnf_installonly_limit: 2
